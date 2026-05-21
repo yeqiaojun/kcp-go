@@ -1324,6 +1324,187 @@ func TestTimedSchedClose(t *testing.T) {
 	ts.Close()
 }
 
+func TestDefaultTimedSchedParallelUsesGOMAXPROCS(t *testing.T) {
+	old := runtime.GOMAXPROCS(3)
+	defer runtime.GOMAXPROCS(old)
+
+	if got := defaultTimedSchedParallel(); got != 3 {
+		t.Fatalf("default parallel = %d, want 3", got)
+	}
+}
+
+func TestDefaultTimedSchedParallelMaximum(t *testing.T) {
+	old := runtime.GOMAXPROCS(8)
+	defer runtime.GOMAXPROCS(old)
+
+	if got := defaultTimedSchedParallel(); got != 4 {
+		t.Fatalf("default parallel = %d, want 4", got)
+	}
+}
+
+func TestDefaultTimedSchedParallelMinimum(t *testing.T) {
+	old := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(old)
+
+	if got := defaultTimedSchedParallel(); got != 2 {
+		t.Fatalf("default parallel = %d, want 2", got)
+	}
+}
+
+func TestTimedSchedZeroParallelStillRunsTasks(t *testing.T) {
+	ts := NewTimedSched(0)
+	defer ts.Close()
+
+	done := make(chan struct{}, 1)
+	ts.Put(func() {
+		done <- struct{}{}
+	}, time.Now())
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scheduled task did not run")
+	}
+}
+
+func TestTimedSchedShardIndexWrapDoesNotPanic(t *testing.T) {
+	ts := NewTimedSched(3)
+	defer ts.Close()
+
+	ts.nextShard.Store(^uint64(0))
+	done := make(chan struct{}, 1)
+
+	ts.Put(func() {
+		done <- struct{}{}
+	}, time.Now())
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("scheduled task did not run")
+	}
+}
+
+func TestTimedSchedCloseFromCallbackDoesNotDeadlock(t *testing.T) {
+	ts := NewTimedSched(1)
+	done := make(chan struct{}, 1)
+
+	ts.Put(func() {
+		ts.Close()
+		done <- struct{}{}
+	}, time.Now())
+
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("Close deadlocked when called from a scheduled callback")
+	}
+}
+
+func TestTimedSchedFutureDeadlineRunsWithinTick(t *testing.T) {
+	ts := NewTimedSched(1)
+	defer ts.Close()
+
+	done := make(chan struct{}, 1)
+	ts.Put(func() {
+		done <- struct{}{}
+	}, time.Now().Add(time.Millisecond))
+
+	select {
+	case <-done:
+	case <-time.After(3 * timedSchedResolution):
+		t.Fatal("future deadline did not run within the fixed tick window")
+	}
+}
+
+func BenchmarkTimedSched5000Recurring(b *testing.B) {
+	const (
+		sessions = 5000
+		tick     = 50 * time.Millisecond
+	)
+
+	for _, parallel := range []int{1, max(runtime.GOMAXPROCS(0), 2)} {
+		b.Run(fmt.Sprintf("parallel=%d", parallel), func(b *testing.B) {
+			ts := NewTimedSched(parallel)
+			defer ts.Close()
+
+			var fired atomic.Uint64
+			stop := make(chan struct{})
+
+			var schedule func()
+			schedule = func() {
+				ts.Put(func() {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					fired.Add(1)
+					schedule()
+				}, time.Now().Add(tick))
+			}
+
+			for range sessions {
+				schedule()
+			}
+
+			deadline := time.Now().Add(3 * time.Second)
+			for fired.Load() < sessions && time.Now().Before(deadline) {
+				runtime.Gosched()
+			}
+			if fired.Load() < sessions {
+				b.Fatalf("warmup incomplete: got %d callbacks, want at least %d", fired.Load(), sessions)
+			}
+
+			b.ResetTimer()
+			start := fired.Load()
+			for i := 0; i < b.N; i++ {
+				target := start + uint64(i+1)*sessions
+				deadline := time.Now().Add(5 * time.Second)
+				for fired.Load() < target && time.Now().Before(deadline) {
+					runtime.Gosched()
+				}
+				if got := fired.Load(); got < target {
+					b.Fatalf("iteration %d timed out: got %d callbacks, want %d", i, got, target)
+				}
+			}
+			b.StopTimer()
+			close(stop)
+		})
+	}
+}
+
+func BenchmarkTimedSched5000Burst(b *testing.B) {
+	const tasks = 5000
+
+	for _, parallel := range []int{1, max(runtime.GOMAXPROCS(0), 2)} {
+		b.Run(fmt.Sprintf("parallel=%d", parallel), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				ts := NewTimedSched(parallel)
+				var fired atomic.Uint64
+				done := make(chan struct{}, 1)
+
+				for range tasks {
+					ts.Put(func() {
+						if fired.Add(1) == tasks {
+							done <- struct{}{}
+						}
+					}, time.Now())
+				}
+
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					ts.Close()
+					b.Fatal("timed out waiting for burst tasks")
+				}
+
+				ts.Close()
+			}
+		})
+	}
+}
+
 func TestListenDial(t *testing.T) {
 	l, err := Listen("127.0.0.1:0")
 	if err != nil {
