@@ -29,21 +29,12 @@ import (
 	"time"
 )
 
-const timedSchedResolution = 10 * time.Millisecond
-
 // SystemTimedSched is the library-level timed scheduler, shared by all sessions.
 // It drives periodic KCP flush()/update() calls, avoiding one goroutine per session.
 var SystemTimedSched *TimedSched = NewTimedSched(defaultTimedSchedParallel())
 
 func defaultTimedSchedParallel() int {
-	n := runtime.GOMAXPROCS(0)
-	if n < 2 {
-		return 2
-	}
-	if n > 4 {
-		return 4
-	}
-	return n
+	return min(max(runtime.GOMAXPROCS(0), 2), 4)
 }
 
 type timedFunc struct {
@@ -51,123 +42,194 @@ type timedFunc struct {
 	ts      time.Time
 }
 
-type timedSchedShard struct {
-	mu       sync.Mutex
-	incoming []timedFunc
-	wake     chan struct{}
+// timedFuncHeap is a min-heap by deadline. It is typed rather than built on
+// container/heap, whose any-typed Push and Pop can allocate for each task.
+type timedFuncHeap []timedFunc
+
+func (h timedFuncHeap) Len() int { return len(h) }
+
+func (h *timedFuncHeap) push(f timedFunc) {
+	*h = append(*h, f)
+	s := *h
+	for i := len(s) - 1; i > 0; {
+		p := (i - 1) / 2
+		if !s[i].ts.Before(s[p].ts) {
+			break
+		}
+		s[i], s[p] = s[p], s[i]
+		i = p
+	}
 }
 
-// TimedSched is a sharded fixed-tick scheduler.
+func (h *timedFuncHeap) pop() timedFunc {
+	s := *h
+	n := len(s) - 1
+	top := s[0]
+	s[0] = s[n]
+	s[n] = timedFunc{} // clear to avoid memory leak (both execute and ts)
+	s = s[:n]
+	for i := 0; ; {
+		l, m := 2*i+1, i
+		if l < n && s[l].ts.Before(s[m].ts) {
+			m = l
+		}
+		if r := l + 1; r < n && s[r].ts.Before(s[m].ts) {
+			m = r
+		}
+		if m == i {
+			break
+		}
+		s[i], s[m] = s[m], s[i]
+		i = m
+	}
+	*h = s
+	return top
+}
+
+// schedSlack is how early a task may run so that one wakeup serves several
+// tasks. It is half of KCP's shortest update interval, 10ms.
+const schedSlack = 5 * time.Millisecond
+
+// testHookBeforeArm runs in a shard just before it arms its timer.
+var testHookBeforeArm atomic.Pointer[func()]
+
+// TimedSched runs functions at given times on a few shard goroutines.
 //
-// Each shard owns one goroutine and scans pending tasks at a fixed cadence.
-// Due-now work also wakes the shard immediately so ready tasks do not wait for
-// the next periodic tick.
+// Put pushes onto a shard's heap under its lock and wakes the shard only when
+// the new task is due before everything already queued there. A shard runs
+// all tasks due within schedSlack per wakeup, outside its lock, so a task may
+// Put itself again. Previously, each Put passed through a feeder goroutine
+// and an unbuffered channel and reset a timer, causing several scheduling
+// handoffs per task.
 type TimedSched struct {
-	shards    []timedSchedShard
+	shards    []tsShard
 	nextShard atomic.Uint64
 
-	dieOnce sync.Once
-	die     chan struct{}
+	die  chan struct{}
+	stop func()
 }
 
-// NewTimedSched creates a sharded fixed-tick scheduler with the given parallelism.
-func NewTimedSched(parallel int) *TimedSched {
-	if parallel < 1 {
-		parallel = 1
-	}
+type tsShard struct {
+	mu    sync.Mutex
+	tasks timedFuncHeap
+	// armed is the deadline the shard goroutine sleeps until, zero if none.
+	armed time.Time
+	wake  chan struct{}
+}
 
+// NewTimedSched starts a scheduler with parallel shards.
+func NewTimedSched(parallel int) *TimedSched {
+	die := make(chan struct{})
 	ts := &TimedSched{
-		shards: make([]timedSchedShard, parallel),
-		die:    make(chan struct{}),
+		shards: make([]tsShard, max(parallel, 1)),
+		die:    die,
+		stop:   sync.OnceFunc(func() { close(die) }),
 	}
 
 	for i := range ts.shards {
-		ts.shards[i].wake = make(chan struct{}, 1)
-		go ts.runShard(&ts.shards[i])
+		sh := &ts.shards[i]
+		sh.wake = make(chan struct{}, 1)
+		go ts.run(sh)
 	}
-
 	return ts
 }
 
-func (ts *TimedSched) runShard(shard *timedSchedShard) {
-	ticker := time.NewTicker(timedSchedResolution)
-	defer ticker.Stop()
-
-	var tasks []timedFunc
+func (ts *TimedSched) run(sh *tsShard) {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	var due []timedFunc
+	allowSlack := true
 	for {
 		select {
-		case <-ticker.C:
-		case <-shard.wake:
 		case <-ts.die:
 			return
+		default:
 		}
 
-		tasks = ts.drainIncoming(shard, tasks)
-		if len(tasks) == 0 {
+		sh.mu.Lock()
+		limit := time.Now()
+		if allowSlack {
+			limit = limit.Add(schedSlack)
+		}
+		for len(sh.tasks) > 0 && !sh.tasks[0].ts.After(limit) {
+			due = append(due, sh.tasks.pop())
+		}
+		var wait time.Duration
+		pending := false
+		sh.armed = time.Time{}
+		if len(due) == 0 && len(sh.tasks) > 0 {
+			if hook := testHookBeforeArm.Load(); hook != nil {
+				(*hook)()
+			}
+			sh.armed = sh.tasks[0].ts
+			wait = time.Until(sh.armed)
+			pending = true
+		}
+		sh.mu.Unlock()
+
+		if len(due) > 0 {
+			for k := range due {
+				due[k].execute()
+				due[k] = timedFunc{}
+			}
+			due = due[:0]
+			allowSlack = false
 			continue
 		}
 
-		now := time.Now()
-		kept := tasks[:0]
-		for i := range tasks {
-			task := tasks[i]
-			if now.After(task.ts) || now.Equal(task.ts) {
-				tasks[i] = timedFunc{}
-				task.execute()
-				continue
-			}
-			kept = append(kept, task)
+		// A head that came due while arming, as after a GC pause, fires at once.
+		// Without a timer no Put could wake the shard for it.
+		var fire <-chan time.Time
+		if pending {
+			timer.Reset(max(wait, 0))
+			fire = timer.C
 		}
-
-		clear(tasks[len(kept):])
-		tasks = kept
+		select {
+		case <-fire:
+			allowSlack = true
+		case <-sh.wake:
+			allowSlack = false
+			if fire != nil && !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-ts.die:
+			return
+		}
 	}
 }
 
-func (ts *TimedSched) drainIncoming(shard *timedSchedShard, tasks []timedFunc) []timedFunc {
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
-
-	if len(shard.incoming) == 0 {
-		return tasks
-	}
-
-	tasks = append(tasks, shard.incoming...)
-	clear(shard.incoming)
-	shard.incoming = shard.incoming[:0]
-	return tasks
-}
-
-// Put a function 'f' awaiting to be executed at 'deadline'
+// Put schedules f to run at deadline. The scheduler may run it up to 5ms early.
 func (ts *TimedSched) Put(f func(), deadline time.Time) {
 	if f == nil {
 		return
 	}
-
 	select {
 	case <-ts.die:
 		return
 	default:
 	}
 
-	idx := int((ts.nextShard.Add(1) - 1) % uint64(len(ts.shards)))
-	shard := &ts.shards[idx]
-
-	shard.mu.Lock()
-	shard.incoming = append(shard.incoming, timedFunc{execute: f, ts: deadline})
-	shard.mu.Unlock()
-
-	if !deadline.After(time.Now()) {
+	sh := &ts.shards[(ts.nextShard.Add(1)-1)%uint64(len(ts.shards))]
+	sh.mu.Lock()
+	sh.tasks.push(timedFunc{f, deadline})
+	// The shard is busy or sleeping until something sooner; only an
+	// earlier head needs it awake.
+	wake := sh.tasks[0].ts.Equal(deadline) && (sh.armed.IsZero() || deadline.Before(sh.armed))
+	sh.mu.Unlock()
+	if wake {
 		select {
-		case shard.wake <- struct{}{}:
+		case sh.wake <- struct{}{}:
 		default:
 		}
 	}
 }
 
-// Close terminates this scheduler
+// Close signals the scheduler to stop without waiting for running callbacks.
+// Tasks already taken by a shard may finish. A scheduled callback may call Close.
 func (ts *TimedSched) Close() {
-	ts.dieOnce.Do(func() {
-		close(ts.die)
-	})
+	ts.stop()
 }

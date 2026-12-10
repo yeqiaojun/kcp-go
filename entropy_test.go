@@ -1,3 +1,25 @@
+// The MIT License (MIT)
+//
+// Copyright (c) 2015 xtaci
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 package kcp
 
 import (
@@ -29,6 +51,47 @@ func TestEntropyAES(t *testing.T) {
 	}
 }
 
+func TestEntropyAESReadMultipleBlocks(t *testing.T) {
+	key := [aes.BlockSize]byte{1, 2, 3, 4}
+	seed := [aes.BlockSize]byte{5, 6, 7, 8}
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	largeRead := &rngAES{block: block, seed: seed}
+	chunkedReads := &rngAES{block: block, seed: seed}
+
+	got := make([]byte, 3*aes.BlockSize+5)
+	n, err := largeRead.Read(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len(got) {
+		t.Fatalf("expected %d bytes, got %d", len(got), n)
+	}
+
+	want := make([]byte, len(got))
+	for offset := 0; offset < len(want); {
+		end := min(offset+aes.BlockSize, len(want))
+		n, err := chunkedReads.Read(want[offset:end])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != end-offset {
+			t.Fatalf("expected %d bytes, got %d", end-offset, n)
+		}
+		offset = end
+	}
+
+	if string(got) != string(want) {
+		t.Fatal("large read differs from equivalent block reads")
+	}
+	if largeRead.count != chunkedReads.count {
+		t.Fatalf("expected equal reseed counters, got %d and %d", largeRead.count, chunkedReads.count)
+	}
+}
+
 func TestEntropyChacha8(t *testing.T) {
 	r := NewEntropyChacha8()
 	buf := make([]byte, 32)
@@ -48,25 +111,6 @@ func TestEntropyChacha8(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("expected 0 bytes, got %d", n)
 	}
-}
-
-func TestSetEntropy(t *testing.T) {
-	// Save original entropy
-	orig := entropy
-	defer SetEntropy(orig)
-
-	// Set custom entropy
-	custom := NewEntropyChacha8()
-	SetEntropy(custom)
-
-	if entropy != custom {
-		t.Fatal("SetEntropy failed")
-	}
-
-	// Test fillRand with custom entropy
-	buf := make([]byte, 10)
-	fillRand(buf)
-	// We can't easily verify the content is from custom, but we can verify it didn't panic
 }
 
 func TestFillRand(t *testing.T) {
@@ -98,7 +142,7 @@ func (m *mockReader) Read(p []byte) (n int, err error) {
 	return len(p), nil
 }
 
-func TestSetEntropyMock(t *testing.T) {
+func TestSetEntropy(t *testing.T) {
 	orig := entropy
 	defer SetEntropy(orig)
 
@@ -128,6 +172,18 @@ func BenchmarkCsprngAES128(b *testing.B) {
 	r := NewEntropyAES()
 	for b.Loop() {
 		io.ReadFull(r, data[:])
+	}
+}
+
+func BenchmarkCsprngAESLarge(b *testing.B) {
+	data := make([]byte, 1024)
+	b.SetBytes(int64(len(data)))
+
+	r := NewEntropyAES()
+	for b.Loop() {
+		if _, err := r.Read(data); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
